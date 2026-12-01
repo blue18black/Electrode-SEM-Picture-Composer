@@ -2957,18 +2957,24 @@ async function runDetectionSweep(state, runId, stopAtFirst) {
 // than rejecting (or silently keeping) the whole candidate over a single outlier. Compares
 // each box against the group's median width/height rather than its min/max, so one bad box
 // can't hide by comparison to another equally-bad one, and can't be masked by many good ones.
+// 大きさのそろった箱のグループだけを残す。以前は「全箱の中央値に近いもの」を残していたが、
+// キムタオルのように背景の凹み（小さな箱）が電極より多く見つかると中央値が凹みの大きさになり、
+// 本物の電極のほうが外れ値として捨てられていた。そこで、各箱を基準に「幅・高さが近い箱の
+// グループ」を作り、面積の合計が最も大きいグループ（＝同じ大きさの電極が並んだもの）を採用する。
+// 小さな凹みがいくら多くても面積の合計では電極の列に勝てず、大きなシミが1つだけあっても
+// 電極の列の合計面積には届かないので、背景がノートでもキムタオルでも同じ方法で効く。
 function filterSizeOutliers(result) {
   if (result.length < 4) return result; // too few boxes to tell a "typical" size from an outlier
-  const median = arr => {
-    const s = [...arr].sort((a, b) => a - b);
-    const mid = Math.floor(s.length / 2);
-    return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
-  };
-  const medianW = median(result.map(c => c.w));
-  const medianH = median(result.map(c => c.h));
   const OUTLIER_RATIO = 1.35;
-  const within = (v, med) => Math.max(v, med) / Math.max(1, Math.min(v, med)) <= OUTLIER_RATIO;
-  return result.filter(c => within(c.w, medianW) && within(c.h, medianH));
+  const near = (a, b) => Math.max(a, b) / Math.max(1, Math.min(a, b)) <= OUTLIER_RATIO;
+  let best = null, bestScore = -1;
+  for (const anchor of result) {
+    const group = result.filter(c => near(c.w, anchor.w) && near(c.h, anchor.h));
+    const score = group.reduce((s, c) => s + c.w * c.h, 0);
+    if (score > bestScore) { bestScore = score; best = group; }
+  }
+  // 元の並び（Ch番号順）を保ったまま返す
+  return result.filter(c => best.includes(c));
 }
 
 // A real board's channels are roughly the same size; if a candidate's box sizes
@@ -3162,8 +3168,15 @@ function detectComponents(imageData, threshold, minW, minH, orderMode) {
     }
   }
 
+  // 画像全体に対して小さすぎる塊（キムタオルの凹みの影・ゴミ・ノートの罫線の切れ端など）は、
+  // 近い箱どうしをまとめる（mergeClose）前に捨てる。残しておくと、電極のすぐ横の凹みが
+  // 電極の箱にまとめられて箱が膨らんだり、凹みの塊が「それらしい数」だけ見つかって
+  // 電極の代わりに採用されたりする。電極1本は少なくとも画像の0.1%以上の画素を占める。
+  const minPixels = w * h * 0.001;
+
   // Filter by size + fill ratio
   let rects = Object.values(boxes).filter(b => {
+    if (b.count < minPixels) return false;
     const bw = b.x2 - b.x1, bh = b.y2 - b.y1;
     if (bw < minW || bh < minH) return false;
     const area = bw * bh;
@@ -3188,7 +3201,14 @@ function detectComponents(imageData, threshold, minW, minH, orderMode) {
   // perfectly column-aligned components — this keeps slightly-off columns
   // from getting split apart (which would break the intended top-to-bottom,
   // column-by-column numbering order).
-  const colTolerance = Math.max(50, w * 0.08);
+  // ただし電極が写真の中で小さく写っている（例: キムタオルの上に引きで撮った写真）と、
+  // 隣り合う電極の中心どうしが画像幅の8%より近くなり、横に並んだ2本が同じ列にまとめられて
+  // 上下の順に番号が振られてしまう（Ch6とCh7が入れ替わる等）。横に並んだ電極は少なくとも
+  // 電極1本分の幅だけ離れているので、許容幅は電極の幅（中央値）の7割までに抑える。
+  const medianOf = arr => { const s = [...arr].sort((a, b) => a - b); return s.length ? s[s.length >> 1] : 0; };
+  const typicalW = medianOf(rects.map(r => r.x2 - r.x1));
+  const typicalH = medianOf(rects.map(r => r.y2 - r.y1));
+  const colTolerance = typicalW > 0 ? Math.min(Math.max(50, w * 0.08), typicalW * 0.7) : Math.max(50, w * 0.08);
   const sortedByX = [...rects].sort((a, b) => a.cx - b.cx);
   const cols = [];
   for (const r of sortedByX) {
@@ -3221,7 +3241,8 @@ function detectComponents(imageData, threshold, minW, minH, orderMode) {
     // Row-major: cluster by cy into rows instead, then number each row
     // left-to-right before moving to the next row down — e.g. 8 boxes on
     // top + 8 below becomes top row Ch1-8, bottom row Ch9-16.
-    const rowTolerance = Math.max(50, h * 0.08);
+    // 列と同じ理由で、縦に並んだ電極を同じ行にまとめないよう電極の高さの7割までに抑える
+    const rowTolerance = typicalH > 0 ? Math.min(Math.max(50, h * 0.08), typicalH * 0.7) : Math.max(50, h * 0.08);
     const sortedByY = [...rects].sort((a, b) => a.cy - b.cy);
     const rows = [];
     for (const r of sortedByY) {
