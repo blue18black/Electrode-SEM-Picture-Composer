@@ -1,0 +1,15 @@
+{
+  "name": "Electrode-SEM-Picture-Composer",
+  "short_name": "Electrode Composer",
+  "description": "電極写真のCh割り当て・SEM結果・電析後の写真と過電圧のまとめ",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#1b1f2a",
+  "theme_color": "#1b1f2a",
+  "lang": "ja",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}
