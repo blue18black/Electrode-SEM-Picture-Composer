@@ -2353,7 +2353,7 @@ function renderQueueList() {
       if (armed) {
         setPlacementMode(false);
       } else {
-        armedPlacement = { text: item.text, data: item.data, queueId: item.id };
+        armedPlacement = { text: item.text, data: item.data, queueId: item.id, rowIndex: item.rowIndex };
         setPlacementMode(true);
       }
     });
@@ -2892,6 +2892,13 @@ function buildDetectionAttempts(base, targetCount) {
       attempts.push({ threshold: th, minW, minH });
     });
   });
+  // 2周目: 隣と接して1つの塊になった電極を分割しながら同じ条件をもう一度試す。
+  // 1周目（分割なし）で想定数ちょうどが見つかればそこで止まるので、これまで検出できていた
+  // 写真の結果は変わらない。
+  if (targetCount != null) {
+    const firstPass = attempts.length;
+    for (let i = 0; i < firstPass; i++) attempts.push({ ...attempts[i], split: true });
+  }
   return attempts;
 }
 
@@ -2924,7 +2931,7 @@ async function runDetectionSweep(state, runId, stopAtFirst) {
     if (state.index % 6 === 0) await new Promise(r => setTimeout(r, 0)); // keep the UI responsive
     if (runId !== detectionRunId) return state; // cancelled — stop burning CPU
     const a = state.attempts[state.index];
-    const rawResult = detectComponents(state.imageData, a.threshold, a.minW, a.minH, state.orderMode);
+    const rawResult = detectComponents(state.imageData, a.threshold, a.minW, a.minH, state.orderMode, a.split);
     if (rawResult.length === 0) continue;
     const result = filterSizeOutliers(scaleComponents(rawResult, 1 / scale));
     if (!sizeConsistencyOk(result)) continue; // wildly mismatched box sizes = not a real layout, skip
@@ -3107,7 +3114,7 @@ function scaleComponents(components, factor) {
 //  - 'column' (default): left-to-right columns, top-to-bottom within each column
 //  - 'row': top-to-bottom rows, left-to-right within each row (e.g. 8+8 on two
 //    rows becomes top row Ch1-8, bottom row Ch9-16)
-function detectComponents(imageData, threshold, minW, minH, orderMode) {
+function detectComponents(imageData, threshold, minW, minH, orderMode, splitJoined) {
   const w = imageData.width, h = imageData.height;
   const data = imageData.data;
 
@@ -3189,6 +3196,14 @@ function detectComponents(imageData, threshold, minW, minH, orderMode) {
 
   // Merge overlapping / close boxes (group nearby ones)
   rects = mergeClose(rects);
+
+  // 隣どうしがほぼ接して置かれた電極は、1つの塊（または mergeClose で1つの箱）になり、
+  // 幅が電極2本分の箱として見つかる。その箱は filterSizeOutliers で大きさの外れ値として
+  // 捨てられるため、2本とも検出から漏れていた（例: 20261207 の Ch23・Ch24）。
+  // そこで、典型的な大きさの約2倍以上ある箱を、暗い画素が最も少ない位置（＝電極の隙間）で分割する。
+  // 分割すると影まで含む緩い閾値でも想定数がそろってしまい箱の当てはまりが悪くなるので、
+  // 分割なしの探索で想定数がそろわなかったときの2周目（splitJoined=true）だけで行う。
+  if (splitJoined) rects = splitJoinedRects(rects, mask, w, h);
 
   // Assign channel numbers. col/row/labelPos are always derived from the
   // physical column grouping below (for the sidebar table and to keep a
@@ -3276,6 +3291,70 @@ function detectComponents(imageData, threshold, minW, minH, orderMode) {
   });
 
   return result;
+}
+
+// 典型的な箱（幅・高さの中央値）の k 倍（k≥2）の大きさになっている箱を k 個に分割する。
+// 横に並んだものは幅方向、縦に並んだものは高さ方向に分ける。もう一方の辺が典型サイズと
+// 同程度のときだけ分割するので、まったく別の大きな物体（シミ・紙片など）は分割しない。
+function splitJoinedRects(rects, mask, w, h) {
+  if (rects.length < 3) return rects; // 典型サイズが決められない
+  const medianOf = arr => { const s = [...arr].sort((a, b) => a - b); return s[s.length >> 1]; };
+  const tw = medianOf(rects.map(r => r.x2 - r.x1));
+  const th = medianOf(rects.map(r => r.y2 - r.y1));
+  if (tw <= 0 || th <= 0) return rects;
+  const similar = (a, b) => Math.max(a, b) / Math.max(1, Math.min(a, b)) <= 1.35;
+
+  // 指定範囲の暗い画素の外接矩形（分割後に箱を電極にぴったり合わせ直す）
+  function tighten(x1, y1, x2, y2) {
+    let nx1 = x2, ny1 = y2, nx2 = x1, ny2 = y1, count = 0;
+    for (let y = y1; y <= y2; y++) for (let x = x1; x <= x2; x++) {
+      if (!mask[y * w + x]) continue;
+      count++;
+      if (x < nx1) nx1 = x; if (x > nx2) nx2 = x;
+      if (y < ny1) ny1 = y; if (y > ny2) ny2 = y;
+    }
+    return count ? { x1: nx1, y1: ny1, x2: nx2, y2: ny2, count } : null;
+  }
+
+  // horizontal=true なら x 方向に k 分割。各分割位置は等分点の前後 ±(1区画の30%) の範囲で
+  // 暗い画素の列（行）合計が最小になる位置を選ぶ。
+  function split(r, k, horizontal) {
+    const a1 = horizontal ? r.x1 : r.y1, a2 = horizontal ? r.x2 : r.y2;
+    const b1 = horizontal ? r.y1 : r.x1, b2 = horizontal ? r.y2 : r.x2;
+    const prof = new Float64Array(a2 - a1 + 1);
+    for (let a = a1; a <= a2; a++) {
+      let s = 0;
+      for (let b = b1; b <= b2; b++) s += horizontal ? mask[b * w + a] : mask[a * w + b];
+      prof[a - a1] = s;
+    }
+    const seg = (a2 - a1) / k, cuts = [a1];
+    for (let i = 1; i < k; i++) {
+      const center = Math.round(a1 + seg * i), win = Math.max(1, Math.round(seg * 0.3));
+      let best = center, bestV = Infinity;
+      for (let a = Math.max(a1 + 1, center - win); a <= Math.min(a2 - 1, center + win); a++) {
+        if (prof[a - a1] < bestV) { bestV = prof[a - a1]; best = a; }
+      }
+      cuts.push(best);
+    }
+    cuts.push(a2 + 1);
+    const parts = [];
+    for (let i = 0; i < k; i++) {
+      const s = cuts[i], e = cuts[i + 1] - 1;
+      const p = horizontal ? tighten(s, r.y1, e, r.y2) : tighten(r.x1, s, r.x2, e);
+      if (p) parts.push(p);
+    }
+    return parts;
+  }
+
+  const out = [];
+  for (const r of rects) {
+    const rw = r.x2 - r.x1, rh = r.y2 - r.y1;
+    const kx = Math.round(rw / tw), ky = Math.round(rh / th);
+    if (kx >= 2 && kx <= 4 && rw / tw >= 1.6 && similar(rh, th)) out.push(...split(r, kx, true));
+    else if (ky >= 2 && ky <= 4 && rh / th >= 1.6 && similar(rw, tw)) out.push(...split(r, ky, false));
+    else out.push(r);
+  }
+  return out;
 }
 
 function mergeClose(rects) {
@@ -3499,6 +3578,20 @@ function renderTable(rows) {
       c.autoLabel = false;
       if (originalImage) drawLabels(detectedComponents);
     });
+    // 手動で置いた箱（または番号なしの箱）は、ラベルを「Ch23 …」のように書き換えたら
+    // 編集を終えた時点でそのCh番号を割り当てる（Picture/SEMの写真対応付けに使われる）。
+    // 入力中に振り直すと表が作り直されて入力が途切れるので、change（フォーカスが外れた時）で行う。
+    labelInput.addEventListener('change', () => {
+      if (c.isLegend || !(c.manualCh || c.ch == null)) return;
+      const before = c.ch;
+      applyManualCh(c, chFromLabelText(c.label));
+      if (c.ch !== before) {
+        renumberAllPhotos();
+        setStatus(c.ch != null
+          ? `<span class="ok">✓ このラベルを Ch${c.ch} として割り当てました</span>`
+          : '<span class="info">Ch番号が読み取れないため、番号なしのラベルにしました</span>');
+      }
+    });
     labelTd.appendChild(labelInput);
 
     const posTd = document.createElement('td');
@@ -3568,15 +3661,32 @@ function setSelected(idx) {
 
 // Returns the next unused ch number after this array, so callers that need to keep
 // numbering going across several photos (renumberAllPhotos) can chain calls together.
-function renumberChannels(components, startAt) {
+// 自動検出の箱に、左から順（並び順）に連番を振り直す。
+// 手動で割り当てた箱（manualCh）は、ユーザーが決めたCh番号をそのまま守り、自動の箱はその番号を
+// 飛ばして振る。例: 自動検出が6個(17〜22相当)＋手動でCh23・Ch24 → 自動は17〜22、手動は23・24のまま。
+// 途中のCh19だけ手動で置いた場合も、自動の箱は 17,18,20,21… と19を避けて振られる。
+function renumberChannels(components, startAt, reserved) {
   let ch = startAt != null ? startAt : channelStartNumber;
   components.forEach(c => {
-    if (c.ch !== null && c.ch !== undefined) {
-      c.ch = ch;
-      ch++;
-    }
+    if (c.ch === null || c.ch === undefined || c.manualCh) return;
+    while (reserved && reserved.has(ch)) ch++;
+    c.ch = ch;
+    ch++;
   });
   return ch;
+}
+
+// 手動ラベルの文字（1行目）から「Ch23」「ch 23」のようなCh番号を読み取る。無ければ null。
+function chFromLabelText(text) {
+  const m = String(text || '').split('\n')[0].match(/^\s*ch\s*(\d+)/i);
+  return m ? parseInt(m[1]) : null;
+}
+
+// 手動の箱のCh番号を決め直す（ラベル文字を書き換えたときなど）。番号が読み取れなければ
+// Ch番号なしに戻す（Picture/SEMの対応付けには使われない）。
+function applyManualCh(c, ch) {
+  if (ch != null) { c.ch = ch; c.manualCh = true; }
+  else if (c.manualCh) { c.ch = null; c.manualCh = false; }
 }
 
 // Keeps ch numbering one continuous sequence across every loaded photo, in their current
@@ -3588,13 +3698,16 @@ function renumberChannels(components, startAt) {
 function renumberAllPhotos() {
   syncActiveIntoPhotos();
   if (photos.length === 0) return;
+  // 手動で割り当てたCh番号は全写真を通して予約し、自動の箱には振らない
+  const reserved = new Set();
+  photos.forEach(p => p.components.forEach(c => { if (c.manualCh && c.ch != null) reserved.add(c.ch); }));
   let nextCh = photos[0].chStart || 1;
   photos.forEach((p, i) => {
     // ユーザーが開始/終了チャンネル番号を明示した写真は、前の写真の検出数に関係なく
     // その番号から振る（例: 1枚目が7個しか検出できなくても、9〜16と指定した2枚目は9から）。
     // 自動割り当てで終了番号が決まっている写真も同様に、その範囲の開始番号を守る。
     if (i > 0 && !p.chRangeManual && !p.chEnd) p.chStart = nextCh;
-    nextCh = renumberChannels(p.components, p.chStart || nextCh);
+    nextCh = renumberChannels(p.components, p.chStart || nextCh, reserved);
   });
   // Data must be re-attached by the NEW ch numbers before labels are rebuilt — otherwise a
   // label whose ch just shifted (e.g. after deleting a stray box) would regenerate its text
@@ -3822,9 +3935,19 @@ function placeLabelAt(cx, cy) {
     data: placement.data || null,
     isLegend
   };
+  // 手動で置いた箱にもCh番号を持たせる（以前は常に ch:null で、Picture/SEM Composer の
+  // 写真対応付けに使われず「写真なし」になっていた）。条件Excelのキューから置いた場合はその行の
+  // Ch番号、それ以外はラベルの文字が「Ch23」のように始まっていればその番号を使う。
+  const manualCh = isLegend ? null
+    : placement.rowIndex != null ? placement.rowIndex + 1
+    : chFromLabelText(placement.text);
+  if (manualCh != null) { newComp.ch = manualCh; newComp.manualCh = true; }
+
   pushUndoSnapshot();
   detectedComponents.push(newComp);
   const newIdx = detectedComponents.length - 1;
+  // 自動検出の箱が同じ番号を使っていたら、その番号を避けて振り直す（条件データの対応も更新される）
+  if (manualCh != null) renumberAllPhotos();
 
   if (placement.queueId != null) {
     labelQueue = labelQueue.filter(q => q.id !== placement.queueId);
